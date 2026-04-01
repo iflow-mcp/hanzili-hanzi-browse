@@ -65,12 +65,15 @@ const MCP_ENTRY = {
     args: ['-y', 'hanzi-browse'],
 };
 // ── Agent registry ─────────────────────────────────────────────────────
-function getAgentRegistry() {
-    const home = homedir();
-    const plat = platform();
+export function getAgentRegistry(deps = {}) {
+    const home = deps.home ?? homedir();
+    const plat = deps.plat ?? platform();
+    const appData = deps.appData ?? process.env.APPDATA ?? join(home, 'AppData', 'Roaming');
+    const pathExists = deps.pathExists ?? existsSync;
+    const runCommand = deps.runCommand ?? execSync;
     const hasCli = (bin) => {
         try {
-            execSync(`which ${bin}`, { stdio: 'ignore' });
+            runCommand(`which ${bin}`, { stdio: 'ignore' });
             return true;
         }
         catch {
@@ -94,7 +97,7 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.cursor', 'mcp.json'),
             skillsDir: () => join(home, '.cursor', 'skills'),
-            detect: () => existsSync(join(home, '.cursor')),
+            detect: () => pathExists(join(home, '.cursor')),
         },
         {
             name: 'Windsurf',
@@ -102,7 +105,7 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.codeium', 'windsurf', 'mcp_config.json'),
             skillsDir: () => join(home, '.codeium', 'windsurf', 'skills'),
-            detect: () => existsSync(join(home, '.codeium', 'windsurf')),
+            detect: () => pathExists(join(home, '.codeium', 'windsurf')),
         },
         {
             name: 'VS Code',
@@ -110,7 +113,7 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.vscode', 'mcp.json'),
             skillsDir: () => join(home, '.vscode', 'skills'),
-            detect: () => existsSync(join(home, '.vscode')),
+            detect: () => pathExists(join(home, '.vscode')),
         },
         {
             name: 'Codex',
@@ -118,7 +121,7 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.codex', 'mcp.json'),
             skillsDir: () => join(home, '.agents', 'skills'),
-            detect: () => existsSync(join(home, '.codex')) || hasCli('codex'),
+            detect: () => pathExists(join(home, '.codex')) || hasCli('codex'),
         },
         {
             name: 'Claude Desktop',
@@ -128,15 +131,15 @@ function getAgentRegistry() {
                 if (plat === 'darwin')
                     return join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
                 if (plat === 'win32')
-                    return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json');
+                    return join(appData, 'Claude', 'claude_desktop_config.json');
                 return join(home, '.config', 'Claude', 'claude_desktop_config.json');
             },
             detect: () => {
                 if (plat === 'darwin')
-                    return existsSync(join(home, 'Library', 'Application Support', 'Claude'));
+                    return pathExists(join(home, 'Library', 'Application Support', 'Claude'));
                 if (plat === 'win32')
-                    return existsSync(join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'Claude'));
-                return existsSync(join(home, '.config', 'Claude'));
+                    return pathExists(join(appData, 'Claude'));
+                return pathExists(join(home, '.config', 'Claude'));
             },
         },
         {
@@ -145,7 +148,7 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.gemini', 'settings.json'),
             skillsDir: () => join(home, '.gemini', 'skills'),
-            detect: () => existsSync(join(home, '.gemini')) || hasCli('gemini'),
+            detect: () => pathExists(join(home, '.gemini')) || hasCli('gemini'),
         },
         {
             name: 'Amp',
@@ -153,21 +156,21 @@ function getAgentRegistry() {
             method: 'json-merge',
             configPath: () => join(home, '.amp', 'mcp.json'),
             skillsDir: () => join(home, '.amp', 'skills'),
-            detect: () => existsSync(join(home, '.amp')),
+            detect: () => pathExists(join(home, '.amp')),
         },
         {
             name: 'Cline',
             slug: 'cline',
             method: 'json-merge',
             configPath: () => join(home, '.cline', 'mcp_settings.json'),
-            detect: () => existsSync(join(home, '.cline')),
+            detect: () => pathExists(join(home, '.cline')),
         },
         {
             name: 'Roo Code',
             slug: 'roo-code',
             method: 'json-merge',
             configPath: () => join(home, '.roo-code', 'mcp_settings.json'),
-            detect: () => existsSync(join(home, '.roo-code')),
+            detect: () => pathExists(join(home, '.roo-code')),
         },
     ];
 }
@@ -177,16 +180,21 @@ function stripJsonComments(text) {
         .replace(/\/\/.*$/gm, '')
         .replace(/\/\*[\s\S]*?\*\//g, '');
 }
-function mergeJsonConfig(configPath) {
+export function mergeJsonConfig(configPath, deps = {}) {
     const agentName = configPath;
+    const pathExists = deps.pathExists ?? existsSync;
+    const readTextFile = deps.readTextFile ?? readFileSync;
+    const writeTextFile = deps.writeTextFile ?? writeFileSync;
+    const ensureDir = deps.ensureDir ?? mkdirSync;
+    const copyFile = deps.copyFile ?? copyFileSync;
     try {
-        if (!existsSync(configPath)) {
-            mkdirSync(join(configPath, '..'), { recursive: true });
+        if (!pathExists(configPath)) {
+            ensureDir(join(configPath, '..'), { recursive: true });
             const config = { mcpServers: { "hanzi-browser": MCP_ENTRY } };
-            writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+            writeTextFile(configPath, JSON.stringify(config, null, 2) + '\n');
             return { agent: agentName, status: 'configured', detail: `created ${configPath}` };
         }
-        const raw = readFileSync(configPath, 'utf-8');
+        const raw = readTextFile(configPath, 'utf-8');
         let config;
         try {
             config = JSON.parse(raw);
@@ -197,9 +205,9 @@ function mergeJsonConfig(configPath) {
             }
             catch {
                 const bakPath = configPath + '.bak';
-                copyFileSync(configPath, bakPath);
+                copyFile(configPath, bakPath);
                 config = { mcpServers: { "hanzi-browser": MCP_ENTRY } };
-                writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+                writeTextFile(configPath, JSON.stringify(config, null, 2) + '\n');
                 return { agent: agentName, status: 'configured', detail: `backed up malformed config to ${bakPath}` };
             }
         }
@@ -212,7 +220,7 @@ function mergeJsonConfig(configPath) {
         if (!config.mcpServers)
             config.mcpServers = {};
         config.mcpServers["hanzi-browser"] = MCP_ENTRY;
-        writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+        writeTextFile(configPath, JSON.stringify(config, null, 2) + '\n');
         return { agent: agentName, status: 'configured', detail: `merged into ${configPath}` };
     }
     catch (err) {
@@ -251,20 +259,25 @@ const BROWSERS = [
     { name: 'Arc', slug: 'arc', macApp: 'Arc', linuxBin: 'arc' },
     { name: 'Chromium', slug: 'chromium', macApp: 'Chromium', linuxBin: 'chromium-browser' },
 ];
-function detectBrowsers() {
-    const plat = platform();
+export function detectBrowsers(deps = {}) {
+    const plat = deps.plat ?? platform();
+    const pathExists = deps.pathExists ?? existsSync;
+    const runCommand = deps.runCommand ?? execSync;
     return BROWSERS.filter(b => {
         if (plat === 'darwin') {
-            return existsSync(`/Applications/${b.macApp}.app`);
+            return pathExists(`/Applications/${b.macApp}.app`);
         }
         try {
-            execSync(`which ${b.linuxBin}`, { stdio: 'ignore' });
+            runCommand(`which ${b.linuxBin}`, { stdio: 'ignore' });
             return true;
         }
         catch {
             return false;
         }
     });
+}
+export function resolveInteractiveMode(options = {}, stdinIsTTY = process.stdin.isTTY ?? false) {
+    return options.yes ? false : stdinIsTTY;
 }
 function openInBrowser(browser, url) {
     const plat = platform();
@@ -700,7 +713,7 @@ export async function runSetup(options = {}) {
     trackEvent("setup_started");
     const registry = getAgentRegistry();
     const only = options.only;
-    const interactive = options.yes ? false : (process.stdin.isTTY ?? false);
+    const interactive = resolveInteractiveMode(options);
     // ── Banner ──
     if (interactive) {
         console.log(BANNER);

@@ -36,6 +36,20 @@ let S = fileStore;
 export function setStoreModule(storeModule) {
     S = storeModule;
 }
+async function fireWebhook(url, payload) {
+    try {
+        const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10000),
+        });
+        log.info("Webhook delivered", {}, { url, status: res.status });
+    }
+    catch (err) {
+        log.warn("Webhook delivery failed", {}, { url, error: err.message });
+    }
+}
 function categorizeError(err) {
     const msg = err.message.toLowerCase();
     if (msg.includes("timeout"))
@@ -530,13 +544,16 @@ async function authenticate(req) {
     }
     return null;
 }
+function isPublishableKey(apiKey) {
+    return apiKey.type === "publishable" || apiKey.keyPrefix?.startsWith("hic_pub_") === true;
+}
 // --- Handlers ---
 const MAX_TASK_LEN = 10_000;
 const MAX_CONTEXT_LEN = 50_000;
 const MAX_URL_LEN = 2048;
 const TASK_TIMEOUT_MS = 30 * 60 * 1000; // 30-minute max per task
 async function handleCreateTask(body, apiKey, requestId) {
-    const { task, url, context, browser_session_id } = body;
+    const { task, url, context, browser_session_id, webhook_url } = body;
     // --- Input validation first (400 errors don't burn rate limit quota) ---
     if (!task?.trim()) {
         return { status: 400, data: { error: "task is required" } };
@@ -564,6 +581,20 @@ async function handleCreateTask(body, apiKey, requestId) {
             status: 400,
             data: { error: "browser_session_id is required. Create one via POST /v1/browser-sessions/pair" },
         };
+    }
+    if (webhook_url !== undefined) {
+        if (typeof webhook_url !== "string" || webhook_url.length > 2048) {
+            return { status: 400, data: { error: "webhook_url must be a string under 2048 characters" } };
+        }
+        try {
+            const parsed = new URL(webhook_url);
+            if (!["http:", "https:"].includes(parsed.protocol)) {
+                return { status: 400, data: { error: "webhook_url must use http or https" } };
+            }
+        }
+        catch {
+            return { status: 400, data: { error: "webhook_url must be a valid URL" } };
+        }
     }
     // --- Credit check (free tier + paid credits) ---
     const allowance = await S.checkTaskAllowance(apiKey.workspaceId);
@@ -623,6 +654,7 @@ async function handleCreateTask(body, apiKey, requestId) {
         url,
         context,
         browserSessionId: browser_session_id,
+        webhookUrl: webhook_url,
     });
     trackManagedEvent("task_created", apiKey.workspaceId, { has_url: !!url, has_context: !!context });
     const abort = new AbortController();
@@ -644,7 +676,23 @@ async function handleCreateTask(body, apiKey, requestId) {
         executeTool: async (toolName, toolInput) => {
             const startMs = Date.now();
             const result = await executeToolViaRelay(toolName, toolInput, browser_session_id);
-            // Save screenshot from tool result (best-effort)
+            const durationMs = Date.now() - startMs;
+            // Save tool result content (best-effort) — enables browsing log access via GET /v1/tasks/:id/steps
+            const rawOutput = result.output;
+            const toolOutput = typeof rawOutput === "string" ? rawOutput
+                : rawOutput ? JSON.stringify(rawOutput).slice(0, 50000)
+                    : "";
+            if (toolOutput) {
+                S.insertTaskStep({
+                    taskRunId: taskRun.id,
+                    step: currentStep,
+                    status: "tool_output",
+                    toolName,
+                    output: toolOutput.slice(0, 50000), // cap at 50KB per step
+                    durationMs,
+                }).catch(() => { });
+            }
+            // Save screenshot from tool result
             if (result.screenshot?.data) {
                 S.insertTaskStep({
                     taskRunId: taskRun.id,
@@ -652,7 +700,7 @@ async function handleCreateTask(body, apiKey, requestId) {
                     status: "screenshot",
                     toolName,
                     screenshot: result.screenshot.data,
-                    durationMs: Date.now() - startMs,
+                    durationMs,
                 }).catch(() => { });
             }
             return result;
@@ -737,12 +785,39 @@ async function handleCreateTask(body, apiKey, requestId) {
             }
         }
         if (updated) {
+            // Send task_complete to extension so overlay hides
+            if (relayConnection) {
+                relayConnection.send({
+                    type: "task_complete",
+                    targetSessionId: browser_session_id,
+                    taskId: taskRun.id,
+                    answer: result.answer,
+                });
+            }
             trackManagedEvent("task_completed", apiKey.workspaceId, {
                 steps: result.steps,
                 duration_ms: Date.now() - taskStartedAt,
                 input_tokens: result.usage.inputTokens,
                 output_tokens: result.usage.outputTokens,
             });
+            // Fire webhook if configured
+            if (taskRun.webhookUrl) {
+                const run = await S.getTaskRun(taskRun.id);
+                if (run) {
+                    fireWebhook(taskRun.webhookUrl, {
+                        event: "task.completed",
+                        task: {
+                            id: run.id,
+                            status: run.status,
+                            answer: run.answer,
+                            steps: run.steps,
+                            usage: run.usage,
+                            created_at: run.createdAt,
+                            completed_at: run.completedAt,
+                        },
+                    });
+                }
+            }
             log.info("Task completed", { requestId, taskId: taskRun.id, workspaceId: apiKey.workspaceId }, { status, steps: result.steps });
         }
     })
@@ -766,6 +841,16 @@ async function handleCreateTask(body, apiKey, requestId) {
                     log.error("Task error status update FAILED permanently", { taskId: taskRun.id }, { error: updateErr.message });
                 }
             }
+        }
+        if (taskRun.webhookUrl) {
+            fireWebhook(taskRun.webhookUrl, {
+                event: "task.failed",
+                task: {
+                    id: taskRun.id,
+                    status: "error",
+                    answer: `Agent loop crashed: ${err.message}`,
+                },
+            });
         }
         log.error("Task crashed", { requestId, taskId: taskRun.id, workspaceId: apiKey.workspaceId }, { error: err.message });
     })
@@ -969,7 +1054,24 @@ async function handleRequest(req, res) {
                 return;
             }
         }
-        // --- Embeddable pairing snippet ---
+        // --- Embeddable pairing component (Stripe Elements-style) ---
+        if (method === "GET" && url === "/embed.js") {
+            const embedPath = join(process.cwd(), "landing/embed.js");
+            if (existsSync(embedPath)) {
+                res.writeHead(200, {
+                    "Content-Type": "application/javascript",
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "public, max-age=3600",
+                });
+                res.end(readFileSync(embedPath));
+            }
+            else {
+                res.writeHead(404);
+                res.end("Not found");
+            }
+            return;
+        }
+        // --- Legacy pairing snippet ---
         if (method === "GET" && url === "/hanzi-pair.js") {
             const snippetPath = join(process.cwd(), "sdk/hanzi-pair.js");
             if (existsSync(snippetPath)) {
@@ -1161,18 +1263,42 @@ async function handleRequest(req, res) {
         }
         // --- Tasks ---
         if (method === "POST" && url === "/v1/tasks") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot create tasks. Use a secret key (hic_live_...)." });
+                return;
+            }
             const body = await parseBody(req);
             const result = await handleCreateTask(body, apiKey, requestId);
             sendJson(req, res, result.status, result.data);
             return;
         }
         if (method === "GET" && url === "/v1/tasks") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot access tasks. Use a secret key (hic_live_...)." });
+                return;
+            }
             const tasks = await S.listTaskRuns(apiKey.workspaceId);
-            sendJson(req, res, 200, { tasks });
+            sendJson(req, res, 200, {
+                tasks: tasks.map((r) => ({
+                    id: r.id,
+                    status: r.status,
+                    task: r.task,
+                    answer: r.answer,
+                    steps: r.steps,
+                    usage: r.usage,
+                    browser_session_id: r.browserSessionId,
+                    created_at: r.createdAt,
+                    completed_at: r.completedAt,
+                })),
+            });
             return;
         }
         const taskMatch = url?.match(/^\/v1\/tasks\/([^/]+)(\/cancel|\/steps|\/screenshots\/(\d+))?$/);
         if (taskMatch) {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot access tasks. Use a secret key (hic_live_...)." });
+                return;
+            }
             const taskId = taskMatch[1];
             const run = await S.getTaskRun(taskId);
             if (!run) {
@@ -1198,9 +1324,7 @@ async function handleRequest(req, res) {
                     sendJson(req, res, 404, { error: "No screenshot at this step" });
                     return;
                 }
-                const buf = Buffer.from(screenshot, "base64");
-                res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": buf.length });
-                res.end(buf);
+                sendJson(req, res, 200, { screenshot });
                 return;
             }
             if (method === "GET" && !taskMatch[2]) {
@@ -1234,24 +1358,34 @@ async function handleRequest(req, res) {
         }
         // --- Usage ---
         if (method === "GET" && url === "/v1/usage") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot access usage data." });
+                return;
+            }
             const summary = await S.getUsageSummary(apiKey.workspaceId);
             sendJson(req, res, 200, summary);
             return;
         }
         // --- API Keys (self-serve) ---
         if (method === "POST" && url === "/v1/api-keys") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot create API keys." });
+                return;
+            }
             const body = await parseBody(req);
             const name = body.name?.trim();
             if (!name || typeof name !== "string" || name.length > 100) {
                 sendJson(req, res, 400, { error: "name is required (string, max 100 chars)" });
                 return;
             }
-            const newKey = await S.createApiKey(apiKey.workspaceId, name);
+            const type = body.type === "publishable" ? "publishable" : "secret";
+            const newKey = await S.createApiKey(apiKey.workspaceId, name, type);
             trackManagedEvent("api_key_created", apiKey.workspaceId);
             sendJson(req, res, 201, {
                 id: newKey.id,
                 key: newKey.key, // plaintext — shown once
                 name: newKey.name,
+                type: newKey.type,
                 created_at: newKey.createdAt,
                 workspace_id: newKey.workspaceId,
                 _warning: "Save this key now. It will not be shown again.",
@@ -1259,9 +1393,13 @@ async function handleRequest(req, res) {
             return;
         }
         if (method === "GET" && url === "/v1/api-keys") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot list API keys." });
+                return;
+            }
             const keys = await S.listApiKeys(apiKey.workspaceId);
             sendJson(req, res, 200, {
-                api_keys: keys.map((k) => ({
+                keys: keys.map((k) => ({
                     id: k.id,
                     key_prefix: k.keyPrefix ? k.keyPrefix + "..." : k.key.slice(0, 12) + "...",
                     name: k.name,
@@ -1273,6 +1411,10 @@ async function handleRequest(req, res) {
         }
         const apiKeyMatch = url?.match(/^\/v1\/api-keys\/([^/]+)$/);
         if (apiKeyMatch && method === "DELETE") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot delete API keys." });
+                return;
+            }
             const keyId = apiKeyMatch[1];
             const deleted = await S.deleteApiKey(keyId, apiKey.workspaceId);
             if (!deleted) {
@@ -1285,6 +1427,10 @@ async function handleRequest(req, res) {
         // --- Billing ---
         // GET /v1/billing/credits — check credit balance + free tier status
         if (method === "GET" && url === "/v1/billing/credits") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot access billing data." });
+                return;
+            }
             const allowance = await S.checkTaskAllowance(apiKey.workspaceId);
             sendJson(req, res, 200, {
                 free_remaining: allowance.freeRemaining,
@@ -1295,6 +1441,10 @@ async function handleRequest(req, res) {
         }
         // POST /v1/billing/checkout — buy credits
         if (method === "POST" && url === "/v1/billing/checkout") {
+            if (isPublishableKey(apiKey)) {
+                sendJson(req, res, 403, { error: "Publishable keys cannot access billing." });
+                return;
+            }
             if (!isBillingEnabled()) {
                 sendJson(req, res, 503, { error: "Billing not configured. Contact support." });
                 return;
@@ -1532,7 +1682,16 @@ export async function runInternalTask(params) {
             task,
             url,
             executeTool: async (toolName, toolInput) => {
-                return executeToolViaRelay(toolName, toolInput, browserSessionId);
+                const result = await executeToolViaRelay(toolName, toolInput, browserSessionId);
+                // Save tool output for browsing log
+                const rawOutput = result.output;
+                const toolOutput = typeof rawOutput === "string" ? rawOutput
+                    : rawOutput ? JSON.stringify(rawOutput).slice(0, 50000)
+                        : "";
+                if (toolOutput) {
+                    S.insertTaskStep({ taskRunId: taskRun.id, step: currentStep, status: "tool_output", toolName, output: toolOutput.slice(0, 50000) }).catch(() => { });
+                }
+                return result;
             },
             onStep: (step) => {
                 currentStep = step.step;
